@@ -46,6 +46,11 @@ class BuilderArgs(Protocol):
     dual_projector_kp_only: bool
     num_keypoints_per_class: list[int]
     num_decoder_registers: int
+    use_prototype_head: bool
+    prototype_path: str
+    semantic_mask_path: str
+    semantic_mask_smoothness: float
+    prototype_background_logit: float | None
     projector_scale: list[str]
     hidden_dim: int
     patch_size: int

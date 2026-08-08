@@ -520,6 +520,11 @@ class ModelConfig(BaseConfig):
     dual_projector_kp_only: bool = False
     num_keypoints_per_class: list[int] = Field(default_factory=list)
     num_decoder_registers: int = 0
+    use_prototype_head: bool = False
+    prototype_path: str = ""
+    semantic_mask_path: str = ""
+    semantic_mask_smoothness: float = Field(default=2.0, gt=0.0)
+    prototype_background_logit: float | None = None
     mask_downsample_ratio: int = 4
     backbone_lora: bool = False
     freeze_encoder: bool = False

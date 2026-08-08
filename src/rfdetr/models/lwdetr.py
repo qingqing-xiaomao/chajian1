@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import copy
 import math
+from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 
 import torch
@@ -28,6 +29,8 @@ from torch import Tensor, nn
 
 if TYPE_CHECKING:
     from rfdetr.config import ModelConfig, TrainConfig
+    from rfdetr.prototypes.classifier import PrototypeClassifier
+    from rfdetr.prototypes.semantic_mask import SemanticMask
 
 from rfdetr.models._defaults import MODEL_DEFAULTS, ModelDefaults
 from rfdetr.models._types import BuilderArgs
@@ -133,6 +136,11 @@ class LWDETR(nn.Module):
         use_grouppose_keypoints: bool = False,
         num_keypoints_per_class: list[int] | None = None,
         grouppose_keypoint_dim_downscale: int = 1,
+        use_prototype_head: bool = False,
+        prototype_path: str = "",
+        semantic_mask_path: str = "",
+        semantic_mask_smoothness: float = 2.0,
+        prototype_background_logit: float | None = None,
     ) -> None:
         """Initializes the model.
 
@@ -145,6 +153,15 @@ class LWDETR(nn.Module):
             aux_loss: True if auxiliary decoding losses (loss at each decoder layer) are to be used.
             group_detr: Number of groups to speed detr training. Default is 1.
             lite_refpoint_refine: TODO
+            use_prototype_head: If ``True``, replace the linear ``class_embed`` output with a
+                prototype-based classifier during ``eval()`` (training keeps the linear head).
+            prototype_path: Path to a prototype ``*.pkl`` written by ``save_prototypes`` / the
+                ``rfdetr-prototypes-cluster`` CLI. Ignored unless ``use_prototype_head`` is set.
+            semantic_mask_path: Optional ReSet-format semantic-mask JSON; when set, prototypes are
+                channel-masked before scoring (TSMa).
+            semantic_mask_smoothness: Sigmoid temperature for the semantic-mask threshold.
+            prototype_background_logit: Optional fixed logit for the implicit background slot; when
+                ``None`` the classifier emits no background column and one is zero-padded.
         """
         super().__init__()
         self.num_queries = num_queries
@@ -225,6 +242,19 @@ class LWDETR(nn.Module):
                     [copy.deepcopy(self.keypoint_embed) for _ in range(group_detr)]
                 )
 
+        # Optional prototype-based classification branch (TSMa). Held as plain attributes --
+        # never registered as submodules/parameters/buffers -- so ``state_dict()`` is byte-for-byte
+        # identical to the linear-head default (pretrained ``class_embed`` loading and checkpoint
+        # saving are untouched), and strict ``load_state_dict`` keeps working.
+        self.use_prototype_head = use_prototype_head
+        self.prototype_path = prototype_path
+        self.semantic_mask_path = semantic_mask_path
+        self.semantic_mask_smoothness = semantic_mask_smoothness
+        self.prototype_background_logit = prototype_background_logit
+        self._prototype_classifier: PrototypeClassifier | None = None
+        self._semantic_mask_module: SemanticMask | None = None
+        self._prototype_warned = False
+
         self._export = False
 
     def reinitialize_detection_head(self, num_classes: int) -> None:
@@ -246,6 +276,105 @@ class LWDETR(nn.Module):
             self.transformer.enc_out_class_embed = nn.ModuleList(
                 [_resize_linear(cast(nn.Linear, m), num_classes) for m in self.transformer.enc_out_class_embed]
             )
+
+        # The cached prototype classifier was validated against the old head width; rebuild lazily.
+        self._prototype_classifier = None
+        self._semantic_mask_module = None
+
+    def _build_prototype_classifier(self) -> None:
+        """Load, validate and cache the prototype classifier and optional semantic mask.
+
+        Lazily loads the prototype ``*.pkl`` (via
+        :func:`rfdetr.prototypes.cluster.load_prototypes`), applies the TSMa semantic-mask
+        channel filter when configured, and caches the result on ``self._prototype_classifier``.
+        The classifier is never registered as a submodule, keeping ``state_dict()`` untouched.
+
+        Raises:
+            ValueError: If the prototype file is missing, its class count does not match the
+                detection head width, its ``class_names`` are malformed, or the semantic-mask
+                JSON does not cover every prototype class.
+        """
+        from rfdetr.prototypes.cluster import load_prototypes
+        from rfdetr.prototypes.semantic_mask import SemanticMask
+
+        clf = load_prototypes(self.prototype_path)
+        expected = self.class_embed.out_features
+        if clf.num_classes + 1 != expected:
+            raise ValueError(
+                f"prototype file {self.prototype_path!r} has {clf.num_classes} foreground classes, but the "
+                f"detection head expects {expected - 1}. Build prototypes over the same class list as the dataset."
+            )
+        class_names = clf.class_names
+        if class_names is None or len(class_names) != clf.num_classes:
+            raise ValueError(
+                f"prototype file {self.prototype_path!r} must carry one class name per prototype row "
+                f"({clf.num_classes} rows)."
+            )
+        if len(set(class_names)) != clf.num_classes:
+            raise ValueError(f"prototype file {self.prototype_path!r} has duplicate class_names")
+
+        device, dtype = next(self.parameters()).device, next(self.parameters()).dtype
+        clf = clf.to(device=device, dtype=dtype)
+        if self.prototype_background_logit is not None:
+            clf.background_logit = self.prototype_background_logit
+
+        if self.semantic_mask_path:
+            semantic_mask = SemanticMask.from_json(
+                self.semantic_mask_path,
+                embed_dim=clf.embed_dim,
+                threshold_smoothness=self.semantic_mask_smoothness,
+            ).to(device=device, dtype=dtype)
+            missing = [name for name in class_names if not semantic_mask.covered(name)]
+            if missing:
+                raise ValueError(f"semantic mask JSON does not cover prototype classes: {missing}")
+            with torch.no_grad():
+                clf.prototypes = semantic_mask.mask_prototypes(clf.prototypes, class_names)
+            self._semantic_mask_module = semantic_mask
+        else:
+            self._semantic_mask_module = None
+
+        self._prototype_classifier = clf
+
+    def _prototype_classify(self, hs: Tensor) -> Tensor:
+        """Score decoder embeddings with the prototype head, falling back to ``class_embed``.
+
+        Only called when ``use_prototype_head`` is set and the model is in ``eval()`` mode (see
+        :meth:`forward`). Falls back to the linear head with a one-time warning when the prototype
+        file is unset or missing, and re-moves the cached classifier if the model changed device/dtype.
+
+        Args:
+            hs: Decoder embeddings of shape ``(num_decoder_layers, B, num_queries, hidden_dim)``.
+
+        Returns:
+            Raw logits of shape ``(num_decoder_layers, B, num_queries, num_classes)`` where
+            ``num_classes == self.class_embed.out_features`` (background column zero-padded when the
+            classifier emits no background slot).
+        """
+        if not self.use_prototype_head:
+            return cast(Tensor, self.class_embed(hs))
+        if not self.prototype_path or not Path(self.prototype_path).is_file():
+            if not self._prototype_warned:
+                logger.warning(
+                    "use_prototype_head=True but prototype_path %r is missing/empty; "
+                    "falling back to the linear class_embed head.",
+                    self.prototype_path,
+                )
+                self._prototype_warned = True
+            return cast(Tensor, self.class_embed(hs))
+        if self._prototype_classifier is None:
+            self._build_prototype_classifier()
+        clf = self._prototype_classifier
+        if clf is None:
+            return cast(Tensor, self.class_embed(hs))
+        device = next(self.parameters()).device
+        if clf.prototypes.device != device or clf.prototypes.dtype != hs.dtype:
+            clf = clf.to(device=device, dtype=hs.dtype)
+            self._prototype_classifier = clf
+        logits = cast(Tensor, clf(hs))
+        num_out = self.class_embed.out_features
+        if logits.shape[-1] < num_out:
+            logits = torch.cat([logits, logits.new_zeros((*logits.shape[:-1], num_out - logits.shape[-1]))], dim=-1)
+        return logits
 
     @staticmethod
     def _create_kp_active_mask(num_keypoints_per_class: list[int]) -> Tensor:
@@ -527,7 +656,11 @@ class LWDETR(nn.Module):
             else:
                 outputs_coord = (self.bbox_embed(hs) + ref_unsigmoid).sigmoid()
 
-            outputs_class = self.class_embed(hs)
+            use_prototype_classifier = self.use_prototype_head and not self.training
+            if use_prototype_classifier:
+                outputs_class = self._prototype_classify(hs)
+            else:
+                outputs_class = self.class_embed(hs)
             outputs_keypoints = None
 
             if self.use_grouppose_keypoints and self.keypoint_embed is not None:
@@ -552,7 +685,10 @@ class LWDETR(nn.Module):
                         )
                     )
                 outputs_keypoints = torch.stack(layer_outputs_keypoints, dim=0)
-                outputs_class = outputs_class + self._aggregate_keypoint_class_logits(outputs_keypoints)
+                # The prototype head emits logits with different semantics/scale; the learned
+                # keypoint class-logit boost only applies to the linear head.
+                if not use_prototype_classifier:
+                    outputs_class = outputs_class + self._aggregate_keypoint_class_logits(outputs_keypoints)
 
             if self.segmentation_head is not None:
                 outputs_masks = seg_head_fwd(features[0].tensors, hs, cast(tuple[int, int], samples.tensors.shape[-2:]))
@@ -841,6 +977,11 @@ def build_model(args: "BuilderArgs") -> LWDETR | tuple[Any, None, None]:
         use_grouppose_keypoints=getattr(args, "use_grouppose_keypoints", False),
         num_keypoints_per_class=getattr(args, "num_keypoints_per_class", []),
         grouppose_keypoint_dim_downscale=getattr(args, "grouppose_keypoint_dim_downscale", 1),
+        use_prototype_head=getattr(args, "use_prototype_head", False),
+        prototype_path=getattr(args, "prototype_path", ""),
+        semantic_mask_path=getattr(args, "semantic_mask_path", ""),
+        semantic_mask_smoothness=getattr(args, "semantic_mask_smoothness", 2.0),
+        prototype_background_logit=getattr(args, "prototype_background_logit", None),
     )
     return model
 

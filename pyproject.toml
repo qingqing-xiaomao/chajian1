@@ -220,6 +220,9 @@ Homepage = "https://github.com/roboflow/rf-detr"
 
 [project.scripts]
 rfdetr = "rfdetr.cli:main"
+rfdetr-prototypes-extract = "rfdetr.prototypes.extract:main"
+rfdetr-prototypes-cluster = "rfdetr.prototypes.cluster:main"
+rfdetr-prototypes-channel-saliency = "rfdetr.prototypes.saliency:main"
 
 [tool.uv]
 # onnx2tf>=2.4.0 pins numpy==1.26.4 (exact). Its dependency ml-dtypes==0.5.1 in turn requires

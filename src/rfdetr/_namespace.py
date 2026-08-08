@@ -57,6 +57,11 @@ _MC_NAMESPACE_FIELDS = {
     "num_decoder_registers",
     "postprocess_trace_alpha",
     "two_stage",
+    "use_prototype_head",
+    "prototype_path",
+    "semantic_mask_path",
+    "semantic_mask_smoothness",
+    "prototype_background_logit",
 }
 
 # TrainConfig fields NOT forwarded to the legacy namespace.
