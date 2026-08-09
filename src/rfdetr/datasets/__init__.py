@@ -57,17 +57,23 @@ def detect_roboflow_format(dataset_dir: Path) -> str:
     if coco_annotation.exists():
         return "coco"
 
-    # Check for YOLO format: look for data.yaml or data.yml and train/images folder
+    # Check for YOLO format: look for data.yaml/data.yml plus a split images dir.
+    # Both the Roboflow layout (train/images) and the Ultralytics layout
+    # (images/train, with split paths declared in data.yaml) are accepted — the
+    # actual split dirs are resolved later by build_roboflow_from_yolo, so this
+    # is only a coarse pre-check.
     yolo_data_file_yaml = dataset_dir / "data.yaml"
     yolo_data_file_yml = dataset_dir / "data.yml"
     yolo_images_dir = dataset_dir / "train" / "images"
-    if (yolo_data_file_yaml.exists() or yolo_data_file_yml.exists()) and yolo_images_dir.exists():
+    yolo_ultralytics_images_dir = dataset_dir / "images" / "train"
+    yolo_yaml_present = yolo_data_file_yaml.exists() or yolo_data_file_yml.exists()
+    if yolo_yaml_present and (yolo_images_dir.exists() or yolo_ultralytics_images_dir.exists()):
         return "yolo"
 
     raise ValueError(
         f"Could not detect dataset format in {dataset_dir}. "
         f"Expected either COCO format (train/_annotations.coco.json) "
-        f"or YOLO format (data.yaml or data.yml + train/images/)"
+        f"or YOLO format (data.yaml or data.yml + train/images/ or images/train/)"
     )
 
 
