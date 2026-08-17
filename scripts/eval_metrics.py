@@ -41,6 +41,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Mapping
 
+import numpy as np
 import torch
 import yaml
 from PIL import Image
@@ -529,6 +530,38 @@ def main() -> None:
     parser.add_argument("--conf", type=float, default=0.25)
     parser.add_argument("--batch_size", type=int, default=1)
     parser.add_argument("--device", default="cuda")
+    parser.add_argument(
+        "--reason-plugin",
+        default="",
+        help="Trained FFT consistency plugin (*.pth). When set, the plugin re-scores "
+        "blurry candidates from a low-threshold pass before the final --conf cut-off.",
+    )
+    parser.add_argument(
+        "--reason-conf-low",
+        type=float,
+        default=None,
+        help="Candidate collection threshold when --reason-plugin is used.  "
+        "Defaults to the plugin's own conf_low so train/eval stay consistent.",
+    )
+    parser.add_argument(
+        "--boost-scale",
+        type=float,
+        default=None,
+        help="Override the plugin's boost_scale (score adjustment per unit of probability above p_threshold).",
+    )
+    parser.add_argument(
+        "--p-threshold",
+        type=float,
+        default=None,
+        help="Override the plugin's p_threshold (sigmoid probability decision line).",
+    )
+    parser.add_argument(
+        "--reason-class-ids",
+        type=str,
+        default=None,
+        help="Comma-separated class ids whose blurry B's the plugin re-scores at "
+        "inference; other classes keep baseline scores (e.g. '24' for FSC only).",
+    )
     args = parser.parse_args()
 
     split = args.split
@@ -549,6 +582,30 @@ def main() -> None:
     # and place the weights there lazily. Point it at the requested device.
     model.model.device = args.device
 
+    # Optional FFT consistency plugin: load it and expose the frozen detector's
+    # class-embedding matrix as the CRDe key/value.
+    reason_plugin = None
+    class_embed_weight = None
+    if args.reason_plugin:
+        from rfdetr.reasoning import PluginLoader
+
+        reason_plugin = PluginLoader.load(args.reason_plugin)
+        if args.boost_scale is not None:
+            reason_plugin.config.boost_scale = args.boost_scale
+        if args.p_threshold is not None:
+            reason_plugin.config.p_threshold = args.p_threshold
+        if args.reason_class_ids is not None:
+            reason_plugin.config.reason_class_ids = tuple(int(x) for x in args.reason_class_ids.split(",") if x.strip())
+        reason_plugin.to(args.device)
+        # model.model is the ModelContext; model.model.model is the underlying
+        # LWDETR module owning the class-embedding head.
+        class_embed_weight = model.model.model.class_embed.weight.detach().to(args.device)
+        # Default the candidate-collection threshold to the plugin's own conf_low
+        # so training and inference use the same A/B band.
+        if args.reason_conf_low is None:
+            args.reason_conf_low = reason_plugin.config.conf_low
+        print(f"[reason-plugin] {args.reason_plugin} conf_low={args.reason_conf_low} target_conf={args.conf}")
+
     # Build per-image stem -> original image path for inference.
     id_to_path = {p.stem: p for p in image_dir.iterdir() if p.is_file() and p.suffix.lower() in IMAGE_EXTENSIONS}
 
@@ -561,11 +618,44 @@ def main() -> None:
                 continue
             res = model.predict(
                 str(path),
-                threshold=args.conf,
-                include_source_image=False,
+                threshold=args.reason_conf_low if reason_plugin is not None else args.conf,
+                include_source_image=reason_plugin is not None,
             )
             d = res
             class_names_pred = d.data.get("class_name", [])
+            if reason_plugin is not None:
+                # Re-score: low-threshold candidates -> plugin -> final --conf cut.
+                source_image = d.metadata.get("source_image")
+                if source_image is None:
+                    raise RuntimeError("--reason-plugin requires include_source_image")
+                cand_boxes = np.asarray(d.xyxy, dtype=np.float32)
+                cand_scores = np.asarray(d.confidence, dtype=np.float32)
+                cand_classes = np.asarray([name2id.get(c, -1) for c in class_names_pred], dtype=np.int64)
+                valid = cand_classes >= 0
+                cand_boxes = cand_boxes[valid]
+                cand_scores = cand_scores[valid]
+                cand_classes = cand_classes[valid]
+                if cand_boxes.size:
+                    out_boxes, out_scores, out_classes = reason_plugin.predict_detections(
+                        source_image=source_image,
+                        candidate_boxes=cand_boxes,
+                        candidate_scores=cand_scores,
+                        candidate_classes=cand_classes,
+                        class_names=names,
+                        class_embed_weight=class_embed_weight,
+                        device=args.device,
+                        target_conf=args.conf,
+                    )
+                    for i in range(len(out_boxes)):
+                        pred_records.append(
+                            BoxRecord(
+                                image_id=img_id,
+                                class_id=int(out_classes[i]),
+                                xyxy=tuple(float(v) for v in out_boxes[i]),
+                                score=float(out_scores[i]),
+                            )
+                        )
+                continue
             for i in range(len(d.xyxy)):
                 class_name = class_names_pred[i]
                 if class_name not in name2id:
