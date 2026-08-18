@@ -169,23 +169,18 @@ class CandidateDataset(Dataset[dict[str, torch.Tensor]]):
                 "target": torch.zeros(0),
                 "image_shape": torch.zeros(0, 2),
             }
-        # Choose one pair per B deterministically from the top-k (first nearest).
-        # Keeping the nearest A is the most informative for the co-occurrence
-        # gate and keeps the pair count equal to the B count per image.
-        selected: list[tuple[int, int]] = []
-        seen_b: set[int] = set()
-        for a_i, b_i in pairs:
-            if b_i not in seen_b:
-                selected.append((int(a_i), int(b_i)))
-                seen_b.add(b_i)
-        a_idx = np.array([p[0] for p in selected], dtype=np.int64)
-        b_idx = np.array([p[1] for p in selected], dtype=np.int64)
+        # Keep ALL Top-K pairs (not just the nearest A per B): each blurry B is
+        # judged against its K nearest clear A's, matching inference which
+        # averages over the Top-K.  This also makes the prediction robust to a
+        # single mis-detected A, since its bad influence is averaged out.
+        a_idx = pairs[:, 0]
+        b_idx = pairs[:, 1]
 
         a_patches = _crop_patches(image, boxes[a_idx], self.config.patch_size)
         b_patches = _crop_patches(image, boxes[b_idx], self.config.patch_size)
         joint_patches = _crop_joint_patches(image, boxes[a_idx], boxes[b_idx], self.config.patch_size)
 
-        n_pairs = len(selected)
+        n_pairs = pairs.shape[0]
         # labels is indexed by ORIGINAL candidate index; b_idx already holds
         # original indices (pairs[:, 1] == b_inds[bi]).
         target = torch.from_numpy(labels[b_idx].astype(np.float32))
