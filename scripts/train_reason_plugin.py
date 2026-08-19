@@ -122,14 +122,8 @@ class CandidateDataset(Dataset[dict[str, torch.Tensor]]):
             num_neg += int((b_labels <= 0.5).sum())
             if has_synthetic and self.config.mask_prob > 0:
                 a_inds, _ = self.builder.split(boxes, scores)
-                # Each synthetic B is paired with min(top_k, num_anchors) A's
-                # (matching _synthetic_item's pair_topk), so the positive-pair
-                # count is num_synth * K, not num_synth.
                 num_synth = max(1, int(self.config.mask_prob * a_inds.size))
-                num_synth = min(num_synth, a_inds.size)
-                num_anchors = a_inds.size - num_synth
-                if num_anchors > 0:
-                    num_pos += num_synth * min(self.config.top_k, num_anchors)
+                num_pos += num_synth
         return num_pos, num_neg
 
     def __len__(self) -> int:
@@ -234,13 +228,10 @@ class CandidateDataset(Dataset[dict[str, torch.Tensor]]):
 
         # Randomly pick ~mask_prob of the A's to mask into synthetic B's.
         num_synth = max(1, int(self.config.mask_prob * a_inds.size))
-        num_synth = min(num_synth, a_inds.size)
         synth_inds = np.random.choice(a_inds, size=num_synth, replace=False)
         anchor_inds = a_inds[~np.isin(a_inds, synth_inds)]
         if anchor_inds.size == 0:
-            # All A's would be masked — keep at least one anchor.  (For a
-            # single-A image there is no room to split into anchor+B; the
-            # empty-pair branch below handles that case.)
+            # All A's would be masked — keep at least one anchor.
             anchor_inds = np.array([synth_inds[0]], dtype=np.int64)
             synth_inds = synth_inds[1:]
 

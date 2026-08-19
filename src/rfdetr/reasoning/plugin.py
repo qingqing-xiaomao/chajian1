@@ -67,9 +67,6 @@ class ReasonConfig:
             synthesise occluded ``B`` positives, supplementing images that have
             no natural blurry candidates.  ``0`` disables.
         mask_fraction: Fraction of a masked patch's pixels set to zero.
-            The ``mask04`` recipe explicitly passes ``0.4`` (partial occlusion,
-            keeps 60% texture); the dataclass default ``0.75`` (near-black) is
-            left unchanged for backward compatibility with other experiments.
         reason_class_ids: If set, the plugin only re-scores blurry ``B``
             candidates of these class ids at inference (other classes keep
             their baseline score untouched).  ``None`` re-scores all classes.
